@@ -1,14 +1,14 @@
-require('dotenv').config();
-const express = require('express');
-const helmet = require('helmet');
-const cors = require('cors');
-const rateLimit = require('express-rate-limit');
-const { body, validationResult } = require('express-validator');
-const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = require('@whiskeysockets/baileys');
-const { Boom } = require('@hapi/boom');
-const NodeCache = require('node-cache');
-const qrcode = require('qrcode');
-const pino = require('pino');
+import 'dotenv/config';
+import express from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import rateLimit from 'express-rate-limit';
+import { body, validationResult } from 'express-validator';
+import makeWASocket, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import NodeCache from 'node-cache';
+import qrcode from 'qrcode';
+import pino from 'pino';
 
 // ============================================
 // LOGGER
@@ -144,14 +144,13 @@ class WhatsAppService {
 
       const messageData = this.extractMessageData(msg);
       
-      const fetch = (await import('node-fetch')).default;
-      await fetch(this.webhookUrl, {
+      const response = await fetch(this.webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(messageData)
       });
 
-      logger.info('Message sent to webhook', { messageId: msg.key.id });
+      logger.info('Message sent to webhook', { messageId: msg.key.id, status: response.status });
     } catch (error) {
       logger.error('Failed to send message to webhook:', error);
     }
@@ -422,147 +421,4 @@ app.get('/api/qr', asyncHandler(async (req, res) => {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             display: flex;
             justify-content: center;
-            align-items: center;
-            min-height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          }
-          .container {
-            background: white;
-            padding: 2rem;
-            border-radius: 1rem;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
-            text-align: center;
-            max-width: 500px;
-          }
-          h2 { color: #333; margin-bottom: 1rem; }
-          img { max-width: 100%; height: auto; border-radius: 0.5rem; }
-          .btn {
-            margin-top: 1rem;
-            padding: 0.75rem 1.5rem;
-            background: #667eea;
-            color: white;
-            border: none;
-            border-radius: 0.5rem;
-            cursor: pointer;
-            font-size: 1rem;
-          }
-          .btn:hover { background: #5568d3; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <h2>🔐 Scan QR Code dengan WhatsApp</h2>
-          <img src="${qr}" alt="QR Code"/>
-          <p style="color: #666;">QR Code akan expired dalam 60 detik</p>
-          <button class="btn" onclick="location.reload()">🔄 Refresh</button>
-        </div>
-      </body>
-      </html>
-    `);
-  } else if (status.connected) {
-    res.send('<h2 style="text-align: center; margin-top: 50px;">✅ WhatsApp sudah terhubung!</h2>');
-  } else {
-    res.send('<h2 style="text-align: center; margin-top: 50px;">⏳ Menunggu QR Code...</h2><meta http-equiv="refresh" content="2">');
-  }
-}));
-
-// Get Status
-app.get('/api/status', authenticate, asyncHandler(async (req, res) => {
-  const status = whatsappService.getStatus();
-  res.json(status);
-}));
-
-// Send Message
-app.post('/api/send-message', authenticate, validateSendMessage, asyncHandler(async (req, res) => {
-  const { number, message } = req.body;
-  const result = await whatsappService.sendMessage(number, message);
-  res.json(result);
-}));
-
-// Send Media
-app.post('/api/send-media', authenticate, validateSendMedia, asyncHandler(async (req, res) => {
-  const { number, mediaUrl, caption, mediaType, fileName } = req.body;
-  const result = await whatsappService.sendMedia(number, mediaUrl, {
-    caption,
-    mediaType,
-    fileName
-  });
-  res.json(result);
-}));
-
-// Logout
-app.post('/api/logout', authenticate, asyncHandler(async (req, res) => {
-  await whatsappService.disconnect();
-  res.json({ success: true, message: 'Logout berhasil' });
-}));
-
-// ============================================
-// ERROR HANDLERS
-// ============================================
-
-// 404 Handler
-app.use((req, res) => {
-  res.status(404).json({
-    success: false,
-    error: 'Endpoint tidak ditemukan'
-  });
-});
-
-// Global Error Handler
-app.use((err, req, res, next) => {
-  logger.error('Error:', {
-    message: err.message,
-    stack: err.stack,
-    path: req.path
-  });
-
-  const statusCode = err.statusCode || 500;
-  const message = err.message || 'Internal Server Error';
-  const details = err.details || null;
-
-  res.status(statusCode).json({
-    success: false,
-    error: message,
-    details,
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
-  });
-});
-
-// ============================================
-// GRACEFUL SHUTDOWN
-// ============================================
-const gracefulShutdown = async (signal) => {
-  logger.info(`${signal} signal received: closing HTTP server`);
-  try {
-    await whatsappService.disconnect();
-    logger.info('WhatsApp disconnected');
-    process.exit(0);
-  } catch (error) {
-    logger.error('Error during shutdown:', error);
-    process.exit(1);
-  }
-};
-
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-
-// ============================================
-// START SERVER
-// ============================================
-const PORT = process.env.PORT || 3000;
-
-app.listen(PORT, async () => {
-  logger.info(`🚀 Server running on port ${PORT}`);
-  logger.info(`📱 Environment: ${process.env.NODE_ENV || 'development'}`);
-  logger.info(`🌐 QR Code: http://localhost:${PORT}/api/qr`);
-  
-  try {
-    await whatsappService.initialize();
-    logger.info('✅ WhatsApp service initialized');
-  } catch (error) {
-    logger.error('❌ Failed to initialize WhatsApp service:', error);
-  }
-});
-
-module.exports = app;
+            align-items
