@@ -1,3 +1,4 @@
+// package.json harus punya: "type": "module"
 import 'dotenv/config';
 import express from 'express';
 import helmet from 'helmet';
@@ -9,6 +10,38 @@ import { Boom } from '@hapi/boom';
 import NodeCache from 'node-cache';
 import qrcode from 'qrcode';
 import pino from 'pino';
+
+/*
+PENTING: Tambahkan ini di package.json Anda:
+
+{
+  "type": "module",
+  "name": "baileys-whatsapp-api",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "@hapi/boom": "^10.0.1",
+    "express": "^4.18.2",
+    "express-validator": "^7.0.1",
+    "express-rate-limit": "^7.1.5",
+    "helmet": "^7.1.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "pino": "^8.17.2",
+    "pino-pretty": "^10.3.1",
+    "qrcode": "^1.5.3",
+    "node-cache": "^5.1.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  }
+}
+*/
 
 // ============================================
 // LOGGER
