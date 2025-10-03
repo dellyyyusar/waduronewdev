@@ -1,103 +1,53 @@
-// server.js
 require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
-const { createServer } = require('http');
-const WhatsAppService = require('./services/whatsapp.service');
-const routes = require('./routes');
-const { errorHandler, notFoundHandler } = require('./middlewares/error.middleware');
-const logger = require('./utils/logger');
-
-const app = express();
-const server = createServer(app);
-
-// Security middleware
-app.use(helmet());
-app.use(cors({
-  origin: process.env.ALLOWED_ORIGINS?.split(',') || '*',
-  credentials: true
-}));
-
-// Rate limiting
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 menit
-  max: 100, // limit 100 request per windowMs
-  message: 'Terlalu banyak request dari IP ini'
-});
-app.use('/api/', limiter);
-
-// Body parser
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-
-// Health check
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
-
-// Routes
-app.use('/api', routes);
-
-// Error handlers
-app.use(notFoundHandler);
-app.use(errorHandler);
-
-// Graceful shutdown
-process.on('SIGTERM', async () => {
-  logger.info('SIGTERM signal received: closing HTTP server');
-  server.close(async () => {
-    await WhatsAppService.disconnect();
-    logger.info('HTTP server closed');
-    process.exit(0);
-  });
-});
-
-process.on('SIGINT', async () => {
-  logger.info('SIGINT signal received: closing HTTP server');
-  server.close(async () => {
-    await WhatsAppService.disconnect();
-    logger.info('HTTP server closed');
-    process.exit(0);
-  });
-});
-
-// Start server
-const PORT = process.env.PORT || 3000;
-
-server.listen(PORT, async () => {
-  logger.info(`Server running on port ${PORT}`);
-  logger.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
-  
-  // Initialize WhatsApp connection
-  try {
-    await WhatsAppService.initialize();
-    logger.info('WhatsApp service initialized');
-  } catch (error) {
-    logger.error('Failed to initialize WhatsApp service:', error);
-  }
-});
-
-module.exports = { app, server };
-
-// ============================================
-// services/whatsapp.service.js
-// ============================================
+const { body, validationResult } = require('express-validator');
 const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 const NodeCache = require('node-cache');
 const qrcode = require('qrcode');
-const logger = require('../utils/logger');
-const { AppError } = require('../utils/errors');
+const pino = require('pino');
 
+// ============================================
+// LOGGER
+// ============================================
+const logger = pino({
+  level: process.env.LOG_LEVEL || 'info',
+  transport: process.env.NODE_ENV === 'development' ? {
+    target: 'pino-pretty',
+    options: {
+      colorize: true,
+      translateTime: 'SYS:standard',
+      ignore: 'pid,hostname'
+    }
+  } : undefined
+});
+
+// ============================================
+// CUSTOM ERROR CLASS
+// ============================================
+class AppError extends Error {
+  constructor(message, statusCode = 500, details = null) {
+    super(message);
+    this.statusCode = statusCode;
+    this.details = details;
+    this.isOperational = true;
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+// ============================================
+// WHATSAPP SERVICE
+// ============================================
 class WhatsAppService {
   constructor() {
     this.sock = null;
     this.qrCode = null;
     this.isConnected = false;
     this.isConnecting = false;
-    this.messageCache = new NodeCache({ stdTTL: 600 }); // 10 menit
+    this.messageCache = new NodeCache({ stdTTL: 600 });
     this.webhookUrl = process.env.WEBHOOK_URL || null;
   }
 
@@ -114,11 +64,11 @@ class WhatsAppService {
 
       this.sock = makeWASocket({
         version,
-        logger: logger.child({ level: 'silent' }),
+        logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger)
+          keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
         },
         browser: ['Baileys-N8N', 'Chrome', '1.0.0'],
         getMessage: async (key) => {
@@ -137,7 +87,6 @@ class WhatsAppService {
   }
 
   setupEventHandlers(saveCreds) {
-    // Connection updates
     this.sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
@@ -175,10 +124,8 @@ class WhatsAppService {
       }
     });
 
-    // Save credentials
     this.sock.ev.on('creds.update', saveCreds);
 
-    // Handle incoming messages
     this.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type === 'notify') {
         for (const msg of messages) {
@@ -189,13 +136,6 @@ class WhatsAppService {
         }
       }
     });
-
-    // Handle message updates (read, delivered, etc)
-    this.sock.ev.on('messages.update', (updates) => {
-      for (const update of updates) {
-        logger.debug('Message update:', update);
-      }
-    });
   }
 
   async handleIncomingMessage(msg) {
@@ -204,7 +144,6 @@ class WhatsAppService {
 
       const messageData = this.extractMessageData(msg);
       
-      // Send to webhook (n8n)
       const fetch = (await import('node-fetch')).default;
       await fetch(this.webhookUrl, {
         method: 'POST',
@@ -249,7 +188,6 @@ class WhatsAppService {
     try {
       const formattedNumber = this.formatPhoneNumber(number);
       
-      // Check if number exists
       const [result] = await this.sock.onWhatsApp(formattedNumber);
       if (!result?.exists) {
         throw new AppError('Nomor WhatsApp tidak terdaftar', 404);
@@ -363,39 +301,113 @@ class WhatsAppService {
   }
 }
 
-module.exports = new WhatsAppService();
+// Initialize WhatsApp Service
+const whatsappService = new WhatsAppService();
 
 // ============================================
-// routes/index.js
+// EXPRESS APP SETUP
 // ============================================
-const express = require('express');
-const router = express.Router();
-const whatsappController = require('../controllers/whatsapp.controller');
-const { validateRequest } = require('../middlewares/validation.middleware');
-const { authenticate } = require('../middlewares/auth.middleware');
+const app = express();
 
-// Apply authentication if API key is set
-if (process.env.API_KEY) {
-  router.use(authenticate);
-}
+// Security middleware
+app.use(helmet());
+app.use(cors({
+  origin: process.env.ALLOWED_ORIGINS?.split(',') || '*',
+  credentials: true
+}));
 
-router.get('/qr', whatsappController.getQRCode);
-router.get('/status', whatsappController.getStatus);
-router.post('/send-message', validateRequest('sendMessage'), whatsappController.sendMessage);
-router.post('/send-media', validateRequest('sendMedia'), whatsappController.sendMedia);
-router.post('/logout', whatsappController.logout);
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  message: { success: false, error: 'Terlalu banyak request dari IP ini' }
+});
+app.use('/api/', limiter);
 
-module.exports = router;
+// Body parser
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // ============================================
-// controllers/whatsapp.controller.js
+// MIDDLEWARE - AUTHENTICATION
 // ============================================
-const WhatsAppService = require('../services/whatsapp.service');
-const { asyncHandler } = require('../utils/asyncHandler');
+const authenticate = (req, res, next) => {
+  if (!process.env.API_KEY) return next();
+  
+  const apiKey = req.headers['x-api-key'] || req.query.apiKey;
+  
+  if (!apiKey || apiKey !== process.env.API_KEY) {
+    return res.status(401).json({ 
+      success: false, 
+      error: 'Invalid or missing API key' 
+    });
+  }
+  
+  next();
+};
 
-exports.getQRCode = asyncHandler(async (req, res) => {
-  const qr = WhatsAppService.getQRCode();
-  const status = WhatsAppService.getStatus();
+// ============================================
+// MIDDLEWARE - VALIDATION
+// ============================================
+const validateSendMessage = [
+  body('number').notEmpty().withMessage('Number wajib diisi')
+    .matches(/^[0-9+\-() ]+$/).withMessage('Format nomor tidak valid'),
+  body('message').notEmpty().withMessage('Message wajib diisi')
+    .isString().withMessage('Message harus berupa string')
+    .isLength({ max: 5000 }).withMessage('Message terlalu panjang'),
+  (req, res, next) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        error: 'Validation error',
+        details: errors.array().map(e => e.msg).join(', ')
+      });
+    }
+    next();
+  }
+];
+
+const validateSendMedia = [
+  body('number').notEmpty().withMessage('Number wajib diisi')
+    .matches(/^[0-9+\-() ]+$/).withMessage('Format nomor tidak valid'),
+  body('mediaUrl').notEmpty().withMessage('MediaUrl wajib diisi')
+    .isURL().withMessage('MediaUrl harus URL valid'),
+  body('mediaType').optional()
+    .isIn(['image', 'video', 'document', 'audio']).withMessage('MediaType tidak valid'),
+  (req, res, next) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        error: 'Validation error',
+        details: errors.array().map(e => e.msg).join(', ')
+      });
+    }
+    next();
+  }
+];
+
+// ============================================
+// MIDDLEWARE - ASYNC HANDLER
+// ============================================
+const asyncHandler = (fn) => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
+
+// ============================================
+// ROUTES
+// ============================================
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Get QR Code
+app.get('/api/qr', asyncHandler(async (req, res) => {
+  const qr = whatsappService.getQRCode();
+  const status = whatsappService.getStatus();
 
   if (qr) {
     res.send(`
@@ -407,14 +419,13 @@ exports.getQRCode = asyncHandler(async (req, res) => {
         <title>WhatsApp QR Code</title>
         <style>
           body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             display: flex;
             justify-content: center;
             align-items: center;
             min-height: 100vh;
             margin: 0;
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            flex-direction: column;
           }
           .container {
             background: white;
@@ -426,7 +437,7 @@ exports.getQRCode = asyncHandler(async (req, res) => {
           }
           h2 { color: #333; margin-bottom: 1rem; }
           img { max-width: 100%; height: auto; border-radius: 0.5rem; }
-          .refresh-btn {
+          .btn {
             margin-top: 1rem;
             padding: 0.75rem 1.5rem;
             background: #667eea;
@@ -436,115 +447,71 @@ exports.getQRCode = asyncHandler(async (req, res) => {
             cursor: pointer;
             font-size: 1rem;
           }
-          .refresh-btn:hover { background: #5568d3; }
+          .btn:hover { background: #5568d3; }
         </style>
       </head>
       <body>
         <div class="container">
-          <h2>Scan QR Code dengan WhatsApp</h2>
+          <h2>🔐 Scan QR Code dengan WhatsApp</h2>
           <img src="${qr}" alt="QR Code"/>
           <p style="color: #666;">QR Code akan expired dalam 60 detik</p>
-          <button class="refresh-btn" onclick="location.reload()">Refresh</button>
+          <button class="btn" onclick="location.reload()">🔄 Refresh</button>
         </div>
       </body>
       </html>
     `);
   } else if (status.connected) {
-    res.send('<h2 style="text-align: center;">✅ WhatsApp sudah terhubung!</h2>');
+    res.send('<h2 style="text-align: center; margin-top: 50px;">✅ WhatsApp sudah terhubung!</h2>');
   } else {
-    res.send('<h2 style="text-align: center;">⏳ QR Code sedang digenerate...</h2><meta http-equiv="refresh" content="2">');
+    res.send('<h2 style="text-align: center; margin-top: 50px;">⏳ Menunggu QR Code...</h2><meta http-equiv="refresh" content="2">');
   }
-});
+}));
 
-exports.getStatus = asyncHandler(async (req, res) => {
-  const status = WhatsAppService.getStatus();
+// Get Status
+app.get('/api/status', authenticate, asyncHandler(async (req, res) => {
+  const status = whatsappService.getStatus();
   res.json(status);
-});
+}));
 
-exports.sendMessage = asyncHandler(async (req, res) => {
+// Send Message
+app.post('/api/send-message', authenticate, validateSendMessage, asyncHandler(async (req, res) => {
   const { number, message } = req.body;
-  const result = await WhatsAppService.sendMessage(number, message);
+  const result = await whatsappService.sendMessage(number, message);
   res.json(result);
-});
+}));
 
-exports.sendMedia = asyncHandler(async (req, res) => {
+// Send Media
+app.post('/api/send-media', authenticate, validateSendMedia, asyncHandler(async (req, res) => {
   const { number, mediaUrl, caption, mediaType, fileName } = req.body;
-  const result = await WhatsAppService.sendMedia(number, mediaUrl, {
+  const result = await whatsappService.sendMedia(number, mediaUrl, {
     caption,
     mediaType,
     fileName
   });
   res.json(result);
-});
+}));
 
-exports.logout = asyncHandler(async (req, res) => {
-  await WhatsAppService.disconnect();
+// Logout
+app.post('/api/logout', authenticate, asyncHandler(async (req, res) => {
+  await whatsappService.disconnect();
   res.json({ success: true, message: 'Logout berhasil' });
+}));
+
+// ============================================
+// ERROR HANDLERS
+// ============================================
+
+// 404 Handler
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'Endpoint tidak ditemukan'
+  });
 });
 
-// ============================================
-// middlewares/validation.middleware.js
-// ============================================
-const { body, validationResult } = require('express-validator');
-const { AppError } = require('../utils/errors');
-
-const validationRules = {
-  sendMessage: [
-    body('number').notEmpty().withMessage('Number wajib diisi')
-      .matches(/^[0-9+\-() ]+$/).withMessage('Format nomor tidak valid'),
-    body('message').notEmpty().withMessage('Message wajib diisi')
-      .isString().withMessage('Message harus berupa string')
-      .isLength({ max: 5000 }).withMessage('Message terlalu panjang (max 5000 karakter)')
-  ],
-  sendMedia: [
-    body('number').notEmpty().withMessage('Number wajib diisi')
-      .matches(/^[0-9+\-() ]+$/).withMessage('Format nomor tidak valid'),
-    body('mediaUrl').notEmpty().withMessage('MediaUrl wajib diisi')
-      .isURL().withMessage('MediaUrl harus berupa URL yang valid'),
-    body('mediaType').optional()
-      .isIn(['image', 'video', 'document', 'audio']).withMessage('MediaType tidak valid')
-  ]
-};
-
-exports.validateRequest = (type) => {
-  return [
-    ...validationRules[type],
-    (req, res, next) => {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        throw new AppError(
-          'Validation error',
-          400,
-          errors.array().map(e => e.msg).join(', ')
-        );
-      }
-      next();
-    }
-  ];
-};
-
-// ============================================
-// middlewares/auth.middleware.js
-// ============================================
-const { AppError } = require('../utils/errors');
-
-exports.authenticate = (req, res, next) => {
-  const apiKey = req.headers['x-api-key'] || req.query.apiKey;
-  
-  if (!apiKey || apiKey !== process.env.API_KEY) {
-    throw new AppError('Invalid or missing API key', 401);
-  }
-  
-  next();
-};
-
-// ============================================
-// middlewares/error.middleware.js
-// ============================================
-const logger = require('../utils/logger');
-
-exports.errorHandler = (err, req, res, next) => {
-  logger.error('Error handler:', {
+// Global Error Handler
+app.use((err, req, res, next) => {
+  logger.error('Error:', {
     message: err.message,
     stack: err.stack,
     path: req.path
@@ -560,110 +527,42 @@ exports.errorHandler = (err, req, res, next) => {
     details,
     ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
   });
-};
-
-exports.notFoundHandler = (req, res) => {
-  res.status(404).json({
-    success: false,
-    error: 'Endpoint tidak ditemukan'
-  });
-};
-
-// ============================================
-// utils/logger.js
-// ============================================
-const pino = require('pino');
-
-const logger = pino({
-  level: process.env.LOG_LEVEL || 'info',
-  transport: process.env.NODE_ENV === 'development' ? {
-    target: 'pino-pretty',
-    options: {
-      colorize: true,
-      translateTime: 'SYS:standard',
-      ignore: 'pid,hostname'
-    }
-  } : undefined
 });
 
-module.exports = logger;
-
 // ============================================
-// utils/errors.js
+// GRACEFUL SHUTDOWN
 // ============================================
-class AppError extends Error {
-  constructor(message, statusCode = 500, details = null) {
-    super(message);
-    this.statusCode = statusCode;
-    this.details = details;
-    this.isOperational = true;
-    Error.captureStackTrace(this, this.constructor);
+const gracefulShutdown = async (signal) => {
+  logger.info(`${signal} signal received: closing HTTP server`);
+  try {
+    await whatsappService.disconnect();
+    logger.info('WhatsApp disconnected');
+    process.exit(0);
+  } catch (error) {
+    logger.error('Error during shutdown:', error);
+    process.exit(1);
   }
-}
-
-module.exports = { AppError };
-
-// ============================================
-// utils/asyncHandler.js
-// ============================================
-exports.asyncHandler = (fn) => (req, res, next) => {
-  Promise.resolve(fn(req, res, next)).catch(next);
 };
 
-// ============================================
-// .env.example
-// ============================================
-/*
-NODE_ENV=development
-PORT=3000
-LOG_LEVEL=info
-
-# API Security (optional)
-API_KEY=your-secret-api-key-here
-
-# CORS
-ALLOWED_ORIGINS=http://localhost:5678,https://your-n8n-instance.com
-
-# Webhook for incoming messages
-WEBHOOK_URL=https://your-n8n-instance.com/webhook/whatsapp-incoming
-*/
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 // ============================================
-// package.json
+// START SERVER
 // ============================================
-/*
-{
-  "name": "baileys-whatsapp-api",
-  "version": "1.0.0",
-  "description": "WhatsApp API using Baileys for n8n integration",
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js",
-    "dev": "nodemon server.js",
-    "lint": "eslint .",
-    "test": "jest"
-  },
-  "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.0",
-    "@hapi/boom": "^10.0.1",
-    "express": "^4.18.2",
-    "express-validator": "^7.0.1",
-    "express-rate-limit": "^7.1.5",
-    "helmet": "^7.1.0",
-    "cors": "^2.8.5",
-    "dotenv": "^16.3.1",
-    "pino": "^8.17.2",
-    "pino-pretty": "^10.3.1",
-    "qrcode": "^1.5.3",
-    "node-cache": "^5.1.2",
-    "node-fetch": "^3.3.2"
-  },
-  "devDependencies": {
-    "nodemon": "^3.0.2",
-    "eslint": "^8.56.0"
-  },
-  "engines": {
-    "node": ">=16.0.0"
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, async () => {
+  logger.info(`🚀 Server running on port ${PORT}`);
+  logger.info(`📱 Environment: ${process.env.NODE_ENV || 'development'}`);
+  logger.info(`🌐 QR Code: http://localhost:${PORT}/api/qr`);
+  
+  try {
+    await whatsappService.initialize();
+    logger.info('✅ WhatsApp service initialized');
+  } catch (error) {
+    logger.error('❌ Failed to initialize WhatsApp service:', error);
   }
-}
-*/
+});
+
+module.exports = app;
